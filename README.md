@@ -56,9 +56,26 @@ Keep that window open while you use the app.
 - `data/orders.json` — saved orders (created automatically)
 - `uploads/` — uploaded files (created automatically)
 
+## Real GCash checkout (PayMongo test mode)
+
+1. Make a free account at https://paymongo.com and open the dashboard.
+2. Go to **Developers → API keys** and copy the **test Secret key** (starts with `sk_test_`).
+3. On Render: your service → **Environment** → **Add Environment Variable**
+   - Key: `PAYMONGO_SECRET_KEY`
+   - Value: your `sk_test_...` key
+   Save. Render redeploys by itself.
+4. Students now pay on PayMongo's real GCash page. In test mode no money moves:
+   PayMongo shows a test page where you approve or fail the payment.
+
+Without the key, the app uses the built-in demo GCash screen. Never put the key in the code or on GitHub.
+
+On your own computer (PowerShell): `$env:PAYMONGO_SECRET_KEY="sk_test_..."; node server.js`
+
 ## Change prices or shops
 
-At the top of `server.js`, edit `CONFIG` (price per page, service fee, shop names), then restart the server.
+At the top of `server.js`, edit `CONFIG` (price per page, tiered service fee, shop names), then restart the server.
+
+Service fee: ₱5 for orders up to ₱30 · ₱8 for ₱31–₱100 · ₱10 above ₱100.
 
 ## What is real and what is fake
 
@@ -67,5 +84,6 @@ At the top of `server.js`, edit `CONFIG` (price per page, service fee, shop name
 | Upload file, page count, price | Real |
 | File reaches the shop (Open file) | Real |
 | Live status updates phone ↔ laptop | Real (same Wi-Fi) |
-| GCash payment | **Fake** demo screen, no money charged |
-| Accounts / login | Not yet: each phone sees its own orders |
+| GCash payment | Real PayMongo GCash checkout in **test mode** (no real money); demo screen if no key |
+| Sign in | Name + student ID (no password), shown to the shop |
+| Saved data on free Render | Resets when the server sleeps or restarts |
