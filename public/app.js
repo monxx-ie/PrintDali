@@ -31,16 +31,53 @@ function setStudent(st) {
     else localStorage.removeItem(STUDENT_KEY);
   } catch {}
 }
-// An order is "mine" if this device placed it or it has my student ID
+// Small hash of the student ID (same as the server), so a phone can spot its own
+// orders in the public queue without anyone seeing student IDs.
+function fnv(str) {
+  let h = 0x811c9dc5;
+  for (const ch of str) { h ^= ch.codePointAt(0); h = Math.imul(h, 0x01000193) >>> 0; }
+  return h.toString(16).padStart(8, '0');
+}
+// An order is "mine" if this device placed it or it belongs to my student ID
 function isMine(o) {
   const st = getStudent();
-  return myCodes().includes(o.code) || Boolean(st && o.studentId && o.studentId.toLowerCase() === st.id.toLowerCase());
+  if (myCodes().includes(o.code)) return true;
+  if (!st) return false;
+  if (o.ownerKey) return o.ownerKey === fnv(st.id.trim().toLowerCase());
+  return Boolean(o.studentId && o.studentId.toLowerCase() === st.id.toLowerCase());
+}
+
+// File name etc. of orders placed on this phone (the public queue doesn't include them)
+const DETAILS_KEY = 'printdali.orderDetails.v1';
+function localDetails(code) {
+  try { return (JSON.parse(localStorage.getItem(DETAILS_KEY)) || {})[code] || {}; } catch { return {}; }
+}
+function saveDetails(o) {
+  try {
+    const all = JSON.parse(localStorage.getItem(DETAILS_KEY)) || {};
+    all[o.code] = { fileName: o.fileName, studentName: o.studentName, studentId: o.studentId };
+    localStorage.setItem(DETAILS_KEY, JSON.stringify(all));
+  } catch {}
+}
+
+// Print shop sign-in (PIN). Kept only for this browser tab session.
+const SHOP_KEY = 'printdali.shopToken.v1';
+function getShopToken() { try { return sessionStorage.getItem(SHOP_KEY) || ''; } catch { return ''; } }
+function setShopToken(t) {
+  try { if (t) sessionStorage.setItem(SHOP_KEY, t); else sessionStorage.removeItem(SHOP_KEY); } catch {}
 }
 
 // ---------- Server calls ----------
 async function api(method, url, body, headers = {}) {
+  const token = getShopToken();
+  if (token) headers = { ...headers, 'X-Shop-Token': token };
   const res = await fetch(url, { method, headers, body });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && token && url !== '/api/shop/login') {   // PIN session expired (server restarted)
+    setShopToken('');
+    connectLive();
+    if (currentView() === 'shop') route();
+  }
   if (!res.ok) throw new Error(data.error || `Server error (${res.status})`);
   return data;
 }
@@ -142,10 +179,11 @@ const currentView = () => (location.hash.replace('#', '') || 'student').split('/
 function route() {
   const [view, arg] = (location.hash.replace('#', '') || 'student').split('/');
   document.querySelectorAll('.viewswitch a').forEach(a => {
-    a.classList.toggle('active', a.dataset.view === (view === 'shop' ? 'shop' : 'student'));
+    a.classList.toggle('active', a.dataset.view === (['shop', 'queue'].includes(view) ? view : 'student'));
   });
-  app.classList.toggle('wide', view === 'shop');
-  if (view === 'shop') return renderShop();
+  app.classList.toggle('wide', view === 'shop' || view === 'queue');
+  if (view === 'shop') return getShopToken() ? renderShop() : renderShopLogin();
+  if (view === 'queue') return renderQueue();
   if (view === 'signin') return renderSignIn();
   if (view === 'new') return getStudent() ? renderNewOrder() : (location.hash = '#signin');
   if (view === 'order' && arg) return renderOrder(arg);
@@ -168,11 +206,14 @@ function applySnapshot(snap) {
     lastStatus[o.code] = o.status;
   });
   // Don't redraw while the user is filling the form, paying, or confirming a reset.
-  const busy = view === 'new' || view === 'signin' || document.querySelector('.backdrop') || document.querySelector('#confirm .card');
+  const busy = view === 'new' || view === 'signin' || (view === 'shop' && !getShopToken()) || document.querySelector('.backdrop') || document.querySelector('#confirm .card');
   if (!busy) route();
 }
+let liveSource = null;
 function connectLive() {
-  const es = new EventSource('/api/events');
+  if (liveSource) liveSource.close();
+  const token = getShopToken();
+  const es = liveSource = new EventSource('/api/events' + (token ? '?t=' + encodeURIComponent(token) : ''));
   es.onmessage = e => { try { applySnapshot(JSON.parse(e.data)); } catch {} };
   // EventSource reconnects by itself if the Wi-Fi drops for a moment.
 }
@@ -192,6 +233,7 @@ function renderStudentHome() {
       <h1>Print ahead. Skip the pila.</h1>
       <p>Upload your file, pay online, and pick it up when it's ready.</p>
       <a class="btn btn-primary" href="${st ? '#new' : '#signin'}">${st ? 'New print order' : 'Sign in to order'}</a>
+      <a class="linkback" href="#queue" style="color:var(--cream);text-align:center">View the print queue</a>
     </section>
     <section class="card">
       <h2 style="font-size:20px">My orders</h2>
@@ -199,7 +241,7 @@ function renderStudentHome() {
         <a class="order-row" href="#order/${o.code}">
           <div class="meta">
             <p class="code">#${o.code}</p>
-            <p class="small muted">${esc(o.fileName)} · ${peso(o.total)}</p>
+            <p class="small muted">${esc(o.fileName || localDetails(o.code).fileName || 'Print order')} · ${peso(o.total)}</p>
             ${o.status === 'waiting' ? `<p class="small" style="font-weight:700">${lineText(o)}</p>` : ''}
           </div>
           ${pill(o.status)}
@@ -383,6 +425,7 @@ async function payWithPaymongo(form, button) {
   try {
     const { order, checkoutUrl } = await sendOrder(form);
     addMyCode(order.code);
+    saveDetails(order);
     lastStatus[order.code] = order.status;
     location.href = checkoutUrl;   // PayMongo's GCash page; it sends the student back here after
   } catch (err) {
@@ -445,6 +488,7 @@ function openGcash(form) {
     try {
       const [{ order }] = await Promise.all([sendOrder(form), delay(1000)]);
       addMyCode(order.code);
+      saveDetails(order);
       lastStatus[order.code] = order.status;
       if (!getOrder(order.code)) orders.push(order);
       close();
@@ -459,7 +503,8 @@ function openGcash(form) {
 
 // ---------- Student: order status ----------
 function renderOrder(code) {
-  const o = getOrder(code);
+  const live = getOrder(code);
+  const o = live && { ...localDetails(code), ...live };
   if (!o) {
     app.innerHTML = `<a class="linkback" href="#student">← Back</a><p class="empty">Order not found.</p>`;
     return;
@@ -482,6 +527,7 @@ function renderOrder(code) {
       <p class="queue-num">#${aheadOf(o) + 1}</p>
       <p style="font-weight:700">${lineText(o)}</p>
       <p class="small muted">This updates live. You'll get an alert when it's ready.</p>
+      <a class="linkback" href="#queue">See the full queue</a>
     </section>` : ''}
     ${o.status === 'unpaid' ? `
     <section class="card">
@@ -503,9 +549,9 @@ function renderOrder(code) {
     <section class="card">
       <h3 style="font-size:17px">Order details</h3>
       <div class="summary small">
-        <div class="line"><span>File</span><span style="text-align:right;overflow-wrap:anywhere">${esc(o.fileName)}</span></div>
+        <div class="line"><span>File</span><span style="text-align:right;overflow-wrap:anywhere">${esc(o.fileName || '—')}</span></div>
         <div class="line"><span>Print</span><span>${o.pages} pg × ${o.copies} · ${o.color === 'bw' ? 'B&amp;W' : 'Color'} · ${esc(o.paper)}</span></div>
-        <div class="line"><span>Name</span><span>${esc(o.studentName || '')} · ${esc(o.studentId || '')}</span></div>
+        <div class="line"><span>Name</span><span>${esc(o.studentName || (getStudent() || {}).name || '')}</span></div>
         <div class="line"><span>Ordered</span><span>${fmtTime(o.createdAt)}</span></div>
         <div class="line"><span>Printing</span><span>${peso(o.printing)}</span></div>
         <div class="line"><span>PrintDali fee</span><span>${peso(o.fee)}</span></div>
@@ -550,7 +596,7 @@ function renderShop() {
       <p class="small muted">${o.pages} pg × ${o.copies} · ${o.color === 'bw' ? 'B&amp;W' : 'Color'} · ${esc(o.paper)}</p>
       <p class="small">Paid <strong>${peso(o.total)}</strong> ${o.payment === 'gcash' ? 'via GCash' : '(demo)'}${shopFilter === 'All shops' ? ` · ${esc(o.shop)}` : ''}</p>
       <div class="actions">
-        <a class="btn btn-ghost btn-small" href="${o.fileUrl}" target="_blank" rel="noopener">Open file</a>
+        <a class="btn btn-ghost btn-small" href="${o.fileUrl}?t=${encodeURIComponent(getShopToken())}" target="_blank" rel="noopener">Open file</a>
         ${o.status === 'waiting' ? `<button class="btn btn-dark btn-small" data-act="printing" data-code="${o.code}">Start printing</button>` : ''}
         ${o.status === 'printing' ? `<button class="btn btn-primary btn-small" data-act="ready" data-code="${o.code}">Mark as ready</button>` : ''}
         ${o.status === 'ready' ? `<button class="btn btn-dark btn-small" data-act="picked" data-code="${o.code}">Picked up</button>` : ''}
@@ -577,6 +623,7 @@ function renderShop() {
           ${['All shops', ...CONFIG.shops].map(s => `<option ${s === shopFilter ? 'selected' : ''}>${esc(s)}</option>`).join('')}
         </select>
         <button class="btn btn-ghost btn-small" id="reset">Reset demo</button>
+        <button class="btn btn-dark btn-small" id="lock">Lock</button>
       </div>
     </div>
     <div class="stats">
@@ -593,6 +640,7 @@ function renderShop() {
     ${col('picked').length ? `<p class="small muted">${col('picked').length} order(s) already picked up.</p>` : ''}
     <div id="confirm"></div>`;
 
+  document.getElementById('lock').onclick = () => { setShopToken(''); connectLive(); route(); toast('Print shop locked.'); };
   document.getElementById('shopfilter').onchange = e => { shopFilter = e.target.value; renderShop(); };
   app.querySelectorAll('[data-act]').forEach(b => {
     b.onclick = async () => {
@@ -625,6 +673,82 @@ function renderShop() {
       } catch (err) { toast(err.message); }
     };
   };
+}
+
+// ---------- Print shop: PIN screen ----------
+function renderShopLogin() {
+  app.innerHTML = `
+    <section class="card pin-card">
+      <p class="eyebrow">Print shop</p>
+      <h1 style="font-size:26px">Staff only</h1>
+      <form id="pinform" class="field" novalidate>
+        <label for="pin">Enter the shop PIN</label>
+        <input class="input pin-input" id="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="12" required>
+        <p class="small" id="pin-error" role="alert" style="color:var(--orange);font-weight:600" hidden></p>
+        <button class="btn btn-dark btn-block" type="submit">Unlock</button>
+      </form>
+      <p class="small muted">Student? You don't need a PIN to check your place in line.</p>
+      <a class="btn btn-ghost btn-block" href="#queue">View the print queue</a>
+    </section>`;
+  const form = document.getElementById('pinform');
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const err = document.getElementById('pin-error');
+    const btn = form.querySelector('button');
+    btn.disabled = true; err.hidden = true;
+    try {
+      const { token } = await api('POST', '/api/shop/login', JSON.stringify({ pin: document.getElementById('pin').value }), { 'Content-Type': 'application/json' });
+      setShopToken(token);
+      const snap = await api('GET', '/api/orders');
+      orders = snap.orders;
+      connectLive();
+      renderShop();
+      toast('Print shop unlocked.');
+    } catch (ex) {
+      err.textContent = ex.message; err.hidden = false; btn.disabled = false;
+      document.getElementById('pin').select();
+    }
+  };
+  document.getElementById('pin').focus();
+}
+
+// ---------- Public queue board (students) ----------
+function renderQueue() {
+  const live = orders.filter(o => o.status !== 'unpaid' && o.status !== 'picked');
+  const mineWaiting = live.filter(o => isMine(o) && o.status === 'waiting');
+  const chip = o => `<li class="qchip ${isMine(o) ? 'mine' : ''}">#${o.code}${isMine(o) ? ' <span class="you">You</span>' : ''}</li>`;
+  const lane = (title, list, cls) => `
+    <div class="qlane ${cls}">
+      <h3>${title} <span class="count">${list.length}</span></h3>
+      ${list.length ? `<ol class="qlist">${list.map(chip).join('')}</ol>` : '<p class="empty">None</p>'}
+    </div>`;
+  const byShop = CONFIG.shops.map(shop => {
+    const inShop = live.filter(o => o.shop === shop).sort((a, b) => a.createdAt - b.createdAt);
+    return `
+      <section class="qshop">
+        <h2>${esc(shop)}</h2>
+        <div class="qlanes">
+          ${lane('Printing now', inShop.filter(o => o.status === 'printing'), 'printing')}
+          ${lane('Waiting', inShop.filter(o => o.status === 'waiting'), 'waiting')}
+          ${lane('Ready for pickup', inShop.filter(o => o.status === 'ready'), 'ready')}
+        </div>
+      </section>`;
+  }).join('');
+  app.innerHTML = `
+    <div class="shop-head">
+      <div>
+        <p class="eyebrow">Live</p>
+        <h1 style="font-size:28px">Print queue</h1>
+      </div>
+      <p class="small muted">Order numbers only. Names and files stay private.</p>
+    </div>
+    ${mineWaiting.length ? mineWaiting.map(o => `
+      <a class="queue mine-banner" href="#order/${o.code}">
+        <p class="small muted">Your order #${o.code}</p>
+        <p class="queue-num">#${aheadOf(o) + 1}</p>
+        <p style="font-weight:700">${lineText(o)}</p>
+      </a>`).join('') : ''}
+    ${byShop}`;
 }
 
 // ---------- Start ----------

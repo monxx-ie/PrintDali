@@ -168,3 +168,22 @@ main.wide { max-width: 1100px; }
 .ticket .student { font-weight: 700; }
 .pill-unpaid { background: #FBE3DA; color: #8A2E12; border: 1px solid #F1B8A3; }
 .status-hero.unpaid { background: #FBE3DA; }
+
+/* Shop PIN */
+.pin-card { max-width: 420px; margin: 24px auto 0; width: 100%; }
+.pin-input { font-size: 24px; letter-spacing: 8px; text-align: center; }
+
+/* Public queue board */
+.qshop { background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+.qshop h2 { font-size: 20px; }
+.qlanes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 700px) { .qlanes { grid-template-columns: 1fr; } }
+.qlane { background: var(--cream-2); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.qlane h3 { font-size: 15px; display: flex; justify-content: space-between; align-items: center; }
+.qlane.printing { background: #FDE9B0; }
+.qlane.ready { background: #FFF1BF; }
+.qlist { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+.qchip { font-family: var(--head); font-weight: 700; background: var(--paper); border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px; font-variant-numeric: tabular-nums; }
+.qchip.mine { background: var(--navy); color: var(--yellow); border-color: var(--navy); }
+.you { font-family: var(--body); font-size: 12px; background: var(--yellow); color: var(--navy); border-radius: 999px; padding: 1px 6px; margin-left: 4px; }
+.mine-banner { text-decoration: none; color: inherit; }
