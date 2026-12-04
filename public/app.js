@@ -1,7 +1,8 @@
 /* PrintDali — front end.
  * Talks to server.js: orders are saved on the laptop running the server, so
  * phones (students) and the laptop (print shop) share the same orders live.
- * Payment is a fake GCash screen: no real money is charged.
+ * Payment: real GCash checkout through PayMongo when the server has a
+ * PAYMONGO_SECRET_KEY (test mode = no real money), otherwise a demo screen.
  */
 
 // ---------- State ----------
@@ -17,6 +18,23 @@ function myCodes() {
 function addMyCode(code) {
   const list = myCodes(); list.push(code);
   try { localStorage.setItem(myKey(), JSON.stringify(list)); } catch {}
+}
+
+// Signed-in student (name + student ID), remembered on this device
+const STUDENT_KEY = 'printdali.student.v1';
+function getStudent() {
+  try { return JSON.parse(localStorage.getItem(STUDENT_KEY)); } catch { return null; }
+}
+function setStudent(st) {
+  try {
+    if (st) localStorage.setItem(STUDENT_KEY, JSON.stringify(st));
+    else localStorage.removeItem(STUDENT_KEY);
+  } catch {}
+}
+// An order is "mine" if this device placed it or it has my student ID
+function isMine(o) {
+  const st = getStudent();
+  return myCodes().includes(o.code) || Boolean(st && o.studentId && o.studentId.toLowerCase() === st.id.toLowerCase());
 }
 
 // ---------- Server calls ----------
@@ -54,6 +72,7 @@ function fmtTime(t) {
   return new Date(t).toLocaleTimeString('en-PH', { hour: 'numeric', minute: '2-digit' });
 }
 const STATUS = {
+  unpaid: { label: 'Not paid', title: 'Waiting for payment', note: 'Finish paying with GCash to send your order to the shop.' },
   waiting: { label: 'Waiting', title: 'Order received', note: 'The shop will start printing soon.' },
   printing: { label: 'Printing', title: 'Printing now', note: 'Almost there. We will alert you when it is ready.' },
   ready: { label: 'Ready', title: 'Ready for pickup', note: 'Show this order number at the counter.' },
@@ -61,10 +80,22 @@ const STATUS = {
 };
 const pill = s => `<span class="pill pill-${s}">${STATUS[s].label}</span>`;
 
+// Tiered service fee: ₱5 up to ₱30, ₱8 for ₱31–₱100, ₱10 above ₱100
+function feeFor(printing) {
+  return CONFIG.feeTiers.find(t => t.upTo === null || printing <= t.upTo).fee;
+}
+function feeRuleText() {
+  let prev = 0;
+  return CONFIG.feeTiers.map(t => {
+    const txt = t.upTo === null ? `${peso(t.fee)} above ${peso(prev)}` : `${peso(t.fee)} up to ${peso(t.upTo)}`;
+    prev = t.upTo; return txt;
+  }).join(' · ');
+}
 function priceFor({ pages, copies, color, paper }) {
   const perPage = CONFIG.pricePerPage[color] + (paper === 'Long' ? CONFIG.longPaperExtra : 0);
   const printing = pages * copies * perPage;
-  return { perPage, printing, fee: CONFIG.serviceFee, total: printing + CONFIG.serviceFee };
+  const fee = feeFor(printing);
+  return { perPage, printing, fee, total: printing + fee };
 }
 
 // Count pages of a PDF without any library (works for most normal PDFs).
@@ -115,7 +146,8 @@ function route() {
   });
   app.classList.toggle('wide', view === 'shop');
   if (view === 'shop') return renderShop();
-  if (view === 'new') return renderNewOrder();
+  if (view === 'signin') return renderSignIn();
+  if (view === 'new') return getStudent() ? renderNewOrder() : (location.hash = '#signin');
   if (view === 'order' && arg) return renderOrder(arg);
   return renderStudentHome();
 }
@@ -128,16 +160,15 @@ function applySnapshot(snap) {
     Object.keys(lastStatus).forEach(k => delete lastStatus[k]);
   }
   orders = snap.orders;
-  const mine = new Set(myCodes());
   const view = currentView();
   orders.forEach(o => {
-    if (view !== 'shop' && mine.has(o.code) && o.status === 'ready' && lastStatus[o.code] && lastStatus[o.code] !== 'ready') {
+    if (view !== 'shop' && isMine(o) && o.status === 'ready' && lastStatus[o.code] && lastStatus[o.code] !== 'ready') {
       readyAlert(o);
     }
     lastStatus[o.code] = o.status;
   });
   // Don't redraw while the user is filling the form, paying, or confirming a reset.
-  const busy = view === 'new' || document.querySelector('.backdrop') || document.querySelector('#confirm .card');
+  const busy = view === 'new' || view === 'signin' || document.querySelector('.backdrop') || document.querySelector('#confirm .card');
   if (!busy) route();
 }
 function connectLive() {
@@ -148,14 +179,19 @@ function connectLive() {
 
 // ---------- Student: home ----------
 function renderStudentHome() {
-  const mine = new Set(myCodes());
-  const list = orders.filter(o => mine.has(o.code)).reverse();
+  const st = getStudent();
+  const list = orders.filter(isMine).reverse();
   app.innerHTML = `
+    ${st ? `
+    <div class="whoami">
+      <p>Hi, <strong>${esc(st.name)}</strong> <span class="muted small">· ${esc(st.id)}</span></p>
+      <button type="button" class="linkbtn" id="signout">Sign out</button>
+    </div>` : ''}
     <section class="hero">
       <p class="eyebrow" style="color:var(--yellow)">PrintDali</p>
       <h1>Print ahead. Skip the pila.</h1>
       <p>Upload your file, pay online, and pick it up when it's ready.</p>
-      <a class="btn btn-primary" href="#new">New print order</a>
+      <a class="btn btn-primary" href="${st ? '#new' : '#signin'}">${st ? 'New print order' : 'Sign in to order'}</a>
     </section>
     <section class="card">
       <h2 style="font-size:20px">My orders</h2>
@@ -167,8 +203,42 @@ function renderStudentHome() {
             ${o.status === 'waiting' ? `<p class="small" style="font-weight:700">${lineText(o)}</p>` : ''}
           </div>
           ${pill(o.status)}
-        </a>`).join('') : `<p class="empty">No orders yet. Tap "New print order" to start.</p>`}
+        </a>`).join('') : `<p class="empty">No orders yet. Tap "${st ? 'New print order' : 'Sign in to order'}" to start.</p>`}
     </section>`;
+  const so = document.getElementById('signout');
+  if (so) so.onclick = () => { setStudent(null); renderStudentHome(); toast('Signed out.'); };
+}
+
+// ---------- Student: sign in ----------
+function renderSignIn() {
+  const st = getStudent() || { name: '', id: '' };
+  app.innerHTML = `
+    <a class="linkback" href="#student">← Back</a>
+    <h1 style="font-size:26px">Sign in</h1>
+    <form class="card" id="signinform" novalidate>
+      <p class="muted small">So the print shop knows whose order it is.</p>
+      <div class="field">
+        <label for="st-name">Full name</label>
+        <input class="input" id="st-name" autocomplete="name" maxlength="60" value="${esc(st.name)}" placeholder="e.g. Juan Dela Cruz" required>
+      </div>
+      <div class="field">
+        <label for="st-id">Student ID</label>
+        <input class="input" id="st-id" maxlength="20" value="${esc(st.id)}" placeholder="e.g. 2023-1234" required>
+      </div>
+      <p class="small" id="st-error" role="alert" style="color:var(--orange);font-weight:600" hidden></p>
+      <button class="btn btn-primary btn-block" type="submit">Continue</button>
+    </form>`;
+  document.getElementById('signinform').onsubmit = e => {
+    e.preventDefault();
+    const name = document.getElementById('st-name').value.trim();
+    const id = document.getElementById('st-id').value.trim();
+    const err = document.getElementById('st-error');
+    if (name.length < 2) { err.textContent = 'Please enter your full name.'; err.hidden = false; return; }
+    if (!/^[A-Za-z0-9-]{4,20}$/.test(id)) { err.textContent = 'Please enter a valid student ID (letters, numbers and dashes only).'; err.hidden = false; return; }
+    setStudent({ name, id });
+    location.hash = '#new';
+  };
+  document.getElementById('st-name').focus();
 }
 
 // ---------- Student: new order ----------
@@ -241,6 +311,7 @@ function renderNewOrder() {
     $('summary').innerHTML = `
       <div class="line"><span>${form.pages} page${form.pages > 1 ? 's' : ''} × ${form.copies} cop${form.copies > 1 ? 'ies' : 'y'} × ${peso(p.perPage)}</span><span>${peso(p.printing)}</span></div>
       <div class="line"><span>PrintDali service fee</span><span>${peso(p.fee)}</span></div>
+      <p class="small muted">Fee: ${feeRuleText()}</p>
       <div class="line total"><span>Total</span><span>${peso(p.total)}</span></div>`;
     const pay = $('pay');
     pay.disabled = !form.file;
@@ -283,12 +354,72 @@ function renderNewOrder() {
   $('minus').onclick = () => { form.copies = Math.max(1, form.copies - 1); $('copies').textContent = form.copies; refresh(); };
   $('plus').onclick = () => { form.copies = Math.min(50, form.copies + 1); $('copies').textContent = form.copies; refresh(); };
   $('shop').onchange = e => { form.shop = e.target.value; };
-  $('pay').onclick = () => { askNotificationPermission(); openGcash(form); };
+  $('pay').onclick = () => {
+    askNotificationPermission();
+    if (CONFIG.paymongo) payWithPaymongo(form, $('pay'));
+    else openGcash(form);
+  };
 
   refresh();
 }
 
-// ---------- Fake GCash payment, then send the order + file to the server ----------
+// ---------- Send the order + file to the server ----------
+function sendOrder(form) {
+  const st = getStudent() || {};
+  const info = {
+    fileName: form.file.name, pages: form.pages, copies: form.copies, color: form.color,
+    paper: form.paper, shop: form.shop, studentName: st.name, studentId: st.id,
+  };
+  return api('POST', '/api/orders', form.file, {
+    'Content-Type': 'application/octet-stream',
+    'X-Order-Info': encodeURIComponent(JSON.stringify(info)),
+  });
+}
+
+// ---------- Real GCash checkout (PayMongo) ----------
+async function payWithPaymongo(form, button) {
+  button.disabled = true;
+  button.textContent = 'Opening GCash…';
+  try {
+    const { order, checkoutUrl } = await sendOrder(form);
+    addMyCode(order.code);
+    lastStatus[order.code] = order.status;
+    location.href = checkoutUrl;   // PayMongo's GCash page; it sends the student back here after
+  } catch (err) {
+    toast(err.message);
+    button.disabled = false;
+    button.textContent = `Pay ${peso(priceFor(form).total)} with GCash`;
+  }
+}
+
+// When the student comes back from PayMongo (?paid=A-001 or ?cancelled=A-001)
+async function handlePaymentReturn() {
+  const params = new URLSearchParams(location.search);
+  const paid = params.get('paid'), cancelled = params.get('cancelled');
+  if (!paid && !cancelled) return;
+  history.replaceState(null, '', location.pathname + location.hash);   // clean the address bar
+  if (paid && /^A-\d+$/.test(paid)) {
+    try {
+      const o = await verifyPayment(paid);
+      if (o.status === 'unpaid') toast("We couldn't confirm your payment yet. Tap \"Check payment\" in a moment.");
+      else toast(`Paid ${peso(o.total)} via GCash. Order #${o.code} sent to the shop!`);
+    } catch (err) { toast(err.message); }
+  }
+  if (cancelled && /^A-\d+$/.test(cancelled)) {
+    try { await api('DELETE', `/api/orders/${cancelled}`); } catch {}
+    orders = orders.filter(o => o.code !== cancelled);
+    toast('Payment cancelled. Your order was not sent.');
+  }
+}
+async function verifyPayment(code) {
+  const o = await api('POST', `/api/orders/${code}/verify`);
+  const local = getOrder(code);
+  if (local) Object.assign(local, o); else orders.push(o);
+  lastStatus[code] = o.status;
+  return o;
+}
+
+// ---------- Demo GCash payment (used when PayMongo is not set up) ----------
 function openGcash(form) {
   const p = priceFor(form);
   const root = document.getElementById('modal-root');
@@ -311,15 +442,8 @@ function openGcash(form) {
   document.getElementById('gc-pay').onclick = async () => {
     const body = document.getElementById('gc-body');
     body.innerHTML = `<div class="spinner" aria-hidden="true"></div><p>Processing payment and sending your file…</p>`;
-    const info = { fileName: form.file.name, pages: form.pages, copies: form.copies, color: form.color, paper: form.paper, shop: form.shop };
     try {
-      const [order] = await Promise.all([
-        api('POST', '/api/orders', form.file, {
-          'Content-Type': 'application/octet-stream',
-          'X-Order-Info': encodeURIComponent(JSON.stringify(info)),
-        }),
-        delay(1000),
-      ]);
+      const [{ order }] = await Promise.all([sendOrder(form), delay(1000)]);
       addMyCode(order.code);
       lastStatus[order.code] = order.status;
       if (!getOrder(order.code)) orders.push(order);
@@ -359,6 +483,14 @@ function renderOrder(code) {
       <p style="font-weight:700">${lineText(o)}</p>
       <p class="small muted">This updates live. You'll get an alert when it's ready.</p>
     </section>` : ''}
+    ${o.status === 'unpaid' ? `
+    <section class="card">
+      <p class="small">If you already paid, tap <strong>Check payment</strong>. Unpaid orders are removed after 1 hour.</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-dark btn-small" id="checkpay">Check payment</button>
+        <button class="btn btn-ghost btn-small" id="cancelorder">Cancel order</button>
+      </div>
+    </section>` : ''}
     <section class="card">
       <ol class="steps">
         ${steps.map((st, i) => `
@@ -373,16 +505,39 @@ function renderOrder(code) {
       <div class="summary small">
         <div class="line"><span>File</span><span style="text-align:right;overflow-wrap:anywhere">${esc(o.fileName)}</span></div>
         <div class="line"><span>Print</span><span>${o.pages} pg × ${o.copies} · ${o.color === 'bw' ? 'B&amp;W' : 'Color'} · ${esc(o.paper)}</span></div>
+        <div class="line"><span>Name</span><span>${esc(o.studentName || '')} · ${esc(o.studentId || '')}</span></div>
         <div class="line"><span>Ordered</span><span>${fmtTime(o.createdAt)}</span></div>
-        <div class="line total"><span>Paid (GCash)</span><span>${peso(o.total)}</span></div>
+        <div class="line"><span>Printing</span><span>${peso(o.printing)}</span></div>
+        <div class="line"><span>PrintDali fee</span><span>${peso(o.fee)}</span></div>
+        <div class="line total"><span>${o.status === 'unpaid' ? 'To pay (GCash)' : o.payment === 'gcash' ? 'Paid (GCash)' : 'Paid (GCash demo)'}</span><span>${peso(o.total)}</span></div>
       </div>
     </section>`;
+  const check = document.getElementById('checkpay');
+  if (check) check.onclick = async () => {
+    check.disabled = true;
+    try {
+      const v = await verifyPayment(o.code);
+      if (v.status === 'unpaid') toast('Payment not received yet.');
+      else toast(`Payment confirmed! Order #${v.code} sent to the shop.`);
+      renderOrder(o.code);
+    } catch (err) { toast(err.message); check.disabled = false; }
+  };
+  const cancel = document.getElementById('cancelorder');
+  if (cancel) cancel.onclick = async () => {
+    try {
+      await api('DELETE', `/api/orders/${o.code}`);
+      orders = orders.filter(x => x.code !== o.code);
+      location.hash = '#student';
+      toast('Order cancelled.');
+    } catch (err) { toast(err.message); }
+  };
 }
 
 // ---------- Print shop dashboard ----------
 let shopFilter = 'All shops';
 function renderShop() {
-  const list = shopFilter === 'All shops' ? orders : orders.filter(o => o.shop === shopFilter);
+  const paidOrders = orders.filter(o => o.status !== 'unpaid');   // unpaid orders never reach the shop
+  const list = shopFilter === 'All shops' ? paidOrders : paidOrders.filter(o => o.shop === shopFilter);
   const today = new Date().toDateString();
   const todays = list.filter(o => new Date(o.createdAt).toDateString() === today);
   const col = st => list.filter(o => o.status === st).sort((a, b) => a.createdAt - b.createdAt);
@@ -390,9 +545,10 @@ function renderShop() {
   const ticket = o => `
     <article class="ticket">
       <div class="top"><span class="code">#${o.code}</span><span class="small muted">${fmtTime(o.createdAt)}</span></div>
+      <p class="student">${esc(o.studentName || 'Student')} <span class="muted small">· ${esc(o.studentId || '')}</span></p>
       <p class="file">${esc(o.fileName)}</p>
       <p class="small muted">${o.pages} pg × ${o.copies} · ${o.color === 'bw' ? 'B&amp;W' : 'Color'} · ${esc(o.paper)}</p>
-      <p class="small">Paid <strong>${peso(o.total)}</strong>${shopFilter === 'All shops' ? ` · ${esc(o.shop)}` : ''}</p>
+      <p class="small">Paid <strong>${peso(o.total)}</strong> ${o.payment === 'gcash' ? 'via GCash' : '(demo)'}${shopFilter === 'All shops' ? ` · ${esc(o.shop)}` : ''}</p>
       <div class="actions">
         <a class="btn btn-ghost btn-small" href="${o.fileUrl}" target="_blank" rel="noopener">Open file</a>
         ${o.status === 'waiting' ? `<button class="btn btn-dark btn-small" data-act="printing" data-code="${o.code}">Start printing</button>` : ''}
@@ -487,6 +643,7 @@ async function start() {
       </section>`;
     return;
   }
+  await handlePaymentReturn();
   route();
   connectLive();
 }
