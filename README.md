@@ -56,6 +56,15 @@ Keep that window open while you use the app.
 - `data/orders.json` — saved orders (created automatically)
 - `uploads/` — uploaded files (created automatically)
 
+## Print shop PIN and the public queue
+
+- **Print shop** page (`#shop`) needs a PIN. The default is **1234**.
+  To change it on Render: service → **Environment** → add `SHOP_PIN` with your own PIN → Save.
+  Only the shop can see student names, open files, change order status, and reset the demo.
+- **Queue** page (`#queue`) is for students: order numbers and status only (no names or files).
+  The student's own order is highlighted with **You** and their place in line.
+- **Lock** on the shop page signs the shop out on that device.
+
 ## Real GCash checkout (PayMongo test mode)
 
 1. Make a free account at https://paymongo.com and open the dashboard.

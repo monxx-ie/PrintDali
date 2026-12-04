@@ -4,6 +4,8 @@
 // Real GCash checkout (PayMongo, test mode): set the environment variable
 // PAYMONGO_SECRET_KEY to your PayMongo secret key (sk_test_...).
 // Without it, the app uses the built-in demo GCash screen instead.
+//
+// Print shop PIN: set the environment variable SHOP_PIN (default 1234).
 
 const http = require('http');
 const fs = require('fs');
@@ -13,6 +15,7 @@ const crypto = require('crypto');
 
 const PORT = Number(process.env.PORT) || 3000;
 const PAYMONGO_KEY = (process.env.PAYMONGO_SECRET_KEY || '').trim();
+const SHOP_PIN = String(process.env.SHOP_PIN || '1234').trim();
 const PAYMONGO_API = process.env.PAYMONGO_API_BASE || 'https://api.paymongo.com/v1'; // override only for testing
 
 // ---------- Settings (change to match real shop prices) ----------
@@ -49,15 +52,42 @@ function save() {
 }
 
 // ---------- Live updates (Server-Sent Events) ----------
-const clients = new Set();
-// Never send the PayMongo session id to browsers.
-const publicOrder = ({ checkoutId, ...o }) => o;
-function snapshot() { return JSON.stringify({ session: db.session, orders: db.orders.map(publicOrder) }); }
-function broadcast() {
-  const msg = `data: ${snapshot()}\n\n`;
-  for (const res of clients) res.write(msg);
+// The print shop (signed in with the PIN) sees everything.
+// Everyone else only sees the queue: order numbers and status, no names or files.
+const clients = new Map(); // response -> true if print shop
+function fnv(str) { // small hash so a phone can recognise its own orders without seeing student IDs
+  let h = 0x811c9dc5;
+  for (const ch of str) { h ^= ch.codePointAt(0); h = Math.imul(h, 0x01000193) >>> 0; }
+  return h.toString(16).padStart(8, '0');
 }
-setInterval(() => { for (const res of clients) res.write(': ping\n\n'); }, 25000);
+const ownerKey = id => fnv(String(id || '').trim().toLowerCase());
+const fullOrder = ({ checkoutId, ...o }) => o; // never send the PayMongo session id
+const queueOrder = o => ({
+  code: o.code, shop: o.shop, status: o.status, createdAt: o.createdAt, updatedAt: o.updatedAt,
+  pages: o.pages, copies: o.copies, color: o.color, paper: o.paper,
+  printing: o.printing, fee: o.fee, total: o.total, payment: o.payment, ownerKey: ownerKey(o.studentId),
+});
+function snapshot(shop) {
+  return JSON.stringify({ session: db.session, orders: db.orders.map(shop ? fullOrder : queueOrder) });
+}
+function broadcast() {
+  const full = `data: ${snapshot(true)}\n\n`, queue = `data: ${snapshot(false)}\n\n`;
+  for (const [res, shop] of clients) res.write(shop ? full : queue);
+}
+setInterval(() => { for (const res of clients.keys()) res.write(': ping\n\n'); }, 25000);
+
+// ---------- Print shop PIN ----------
+const shopTokens = new Set();
+const pinTries = new Map(); // ip -> { count, until }
+function isShop(req, url) {
+  const t = req.headers['x-shop-token'] || url.searchParams.get('t');
+  return Boolean(t && shopTokens.has(t));
+}
+function pinMatches(pin) {
+  const a = crypto.createHash('sha256').update(String(pin)).digest();
+  const b = crypto.createHash('sha256').update(SHOP_PIN).digest();
+  return crypto.timingSafeEqual(a, b);
+}
 
 // Remove orders that were never paid
 setInterval(() => {
@@ -189,12 +219,32 @@ async function handle(req, res) {
     return json(res, 200, { ...CONFIG, session: db.session, paymongo: Boolean(PAYMONGO_KEY) });
   }
 
-  if (p === '/api/orders' && req.method === 'GET') return json(res, 200, JSON.parse(snapshot()));
+  const shop = isShop(req, url);
+
+  if (p === '/api/shop/login' && req.method === 'POST') {
+    const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+    const tries = pinTries.get(ip) || { count: 0, until: 0 };
+    if (tries.until > Date.now()) return json(res, 429, { error: 'Too many wrong PINs. Try again in a few minutes.' });
+    let body;
+    try { body = JSON.parse((await readBody(req, 1000)).toString() || '{}'); } catch { return json(res, 400, { error: 'Bad request.' }); }
+    if (!pinMatches(body.pin || '')) {
+      tries.count += 1;
+      if (tries.count >= 5) { tries.count = 0; tries.until = Date.now() + 5 * 60 * 1000; }
+      pinTries.set(ip, tries);
+      return json(res, 401, { error: 'Wrong PIN.' });
+    }
+    pinTries.delete(ip);
+    const token = crypto.randomBytes(18).toString('hex');
+    shopTokens.add(token);
+    return json(res, 200, { token });
+  }
+
+  if (p === '/api/orders' && req.method === 'GET') return json(res, 200, JSON.parse(snapshot(shop)));
 
   if (p === '/api/events' && req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
-    res.write(`data: ${snapshot()}\n\n`);
-    clients.add(res);
+    res.write(`data: ${snapshot(shop)}\n\n`);
+    clients.set(res, shop);
     req.on('close', () => clients.delete(res));
     return;
   }
@@ -246,7 +296,7 @@ async function handle(req, res) {
     db.orders.push(full);
     save();
     console.log(`New order #${code} by ${studentName} (${studentId}): ${fileName} — ₱${full.total} ${PAYMONGO_KEY ? '(awaiting GCash)' : '(demo payment)'}`);
-    return json(res, 201, { order: publicOrder(full), checkoutUrl });
+    return json(res, 201, { order: fullOrder(full), checkoutUrl });
   }
 
   // Check with PayMongo whether an order was paid
@@ -254,7 +304,7 @@ async function handle(req, res) {
   if (m && req.method === 'POST') {
     const o = db.orders.find(x => x.code === m[1]);
     if (!o) return json(res, 404, { error: 'Order not found.' });
-    if (o.status !== 'unpaid') return json(res, 200, publicOrder(o));
+    if (o.status !== 'unpaid') return json(res, 200, queueOrder(o));
     if (!PAYMONGO_KEY || !o.checkoutId) return json(res, 400, { error: 'This order has no GCash checkout.' });
     const session = await paymongo('GET', `/checkout_sessions/${encodeURIComponent(o.checkoutId)}`);
     if (isPaid(session)) {
@@ -262,11 +312,12 @@ async function handle(req, res) {
       save();
       console.log(`Order #${o.code} paid via GCash (PayMongo).`);
     }
-    return json(res, 200, publicOrder(o));
+    return json(res, 200, queueOrder(o));
   }
 
   m = p.match(/^\/api\/orders\/(A-\d+)$/);
   if (m && req.method === 'PATCH') {
+    if (!shop) return json(res, 401, { error: 'Print shop PIN required.' });
     const o = db.orders.find(x => x.code === m[1]);
     if (!o) return json(res, 404, { error: 'Order not found.' });
     if (o.status === 'unpaid') return json(res, 400, { error: 'This order is not paid yet.' });
@@ -276,7 +327,7 @@ async function handle(req, res) {
     o.status = body.status; o.updatedAt = Date.now();
     save();
     console.log(`Order #${o.code} is now: ${o.status}`);
-    return json(res, 200, publicOrder(o));
+    return json(res, 200, fullOrder(o));
   }
 
   // Cancel an unpaid order (student backed out of GCash)
@@ -291,6 +342,7 @@ async function handle(req, res) {
   }
 
   if (p === '/api/orders' && req.method === 'DELETE') {
+    if (!shop) return json(res, 401, { error: 'Print shop PIN required.' });
     for (const f of fs.readdirSync(UPLOADS)) fs.rmSync(path.join(UPLOADS, f), { force: true });
     db = { session: newSession(), seq: 0, orders: [] };
     save();
@@ -298,7 +350,10 @@ async function handle(req, res) {
     return json(res, 200, { ok: true });
   }
 
-  if (p.startsWith('/uploads/') && req.method === 'GET') return serveFile(res, UPLOADS, p.slice('/uploads/'.length));
+  if (p.startsWith('/uploads/') && req.method === 'GET') {
+    if (!shop) { res.writeHead(401, { 'Content-Type': 'text/plain' }); return res.end('Print shop PIN required.'); }
+    return serveFile(res, UPLOADS, p.slice('/uploads/'.length));
+  }
 
   if (req.method === 'GET') return serveFile(res, PUBLIC, p === '/' ? 'index.html' : p.slice(1));
 
@@ -318,6 +373,6 @@ http.createServer((req, res) => {
   console.log(`  On this computer:        http://localhost:${PORT}`);
   ips.forEach(ip => console.log(`  On phones (same Wi-Fi):  http://${ip}:${PORT}`));
   console.log(`\n  Payments: ${PAYMONGO_KEY ? 'GCash via PayMongo (' + (PAYMONGO_KEY.startsWith('sk_test') ? 'TEST mode' : 'LIVE mode') + ')' : 'demo GCash screen (no PAYMONGO_SECRET_KEY set)'}`);
-  console.log('  Print shop view: add  #shop  to the end of the address.');
+  console.log(`  Print shop view: add  #shop  to the end of the address. PIN: ${process.env.SHOP_PIN ? '(from SHOP_PIN)' : '1234 (default)'}`);
   console.log('  Keep this window open. Press Ctrl + C to stop.\n');
 });
