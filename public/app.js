@@ -55,7 +55,7 @@ function localDetails(code) {
 function saveDetails(o) {
   try {
     const all = JSON.parse(localStorage.getItem(DETAILS_KEY)) || {};
-    all[o.code] = { fileName: o.fileName, studentName: o.studentName, studentId: o.studentId };
+    all[o.code] = { fileName: o.fileName, files: (o.files || []).map(f => ({ name: f.name, pages: f.pages })), studentName: o.studentName, studentId: o.studentId };
     localStorage.setItem(DETAILS_KEY, JSON.stringify(all));
   } catch {}
 }
@@ -286,7 +286,9 @@ function renderSignIn() {
 // ---------- Student: new order ----------
 function renderNewOrder() {
   const P = CONFIG.pricePerPage;
-  const form = { file: null, pages: 1, copies: 1, color: 'bw', paper: CONFIG.papers[0], shop: CONFIG.shops[0] };
+  const MAX_FILES = 10, MAX_BYTES = 25 * 1024 * 1024;
+  // files: [{ file, pages, counted }]; form.pages is the total of all files
+  const form = { files: [], pages: 0, copies: 1, color: 'bw', paper: CONFIG.papers[0], shop: CONFIG.shops[0] };
 
   app.innerHTML = `
     <a class="linkback" href="#student">← Back</a>
@@ -294,19 +296,14 @@ function renderNewOrder() {
 
     <section class="card">
       <div class="field">
-        <span class="label">1. Your file</span>
+        <span class="label">1. Your files</span>
         <label class="dropzone" id="drop" for="file">
           <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#D14A22" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v4h16v-4"/></svg>
-          <strong>Tap to choose a file</strong>
-          <span class="small muted">PDF or Word (.docx), up to 25 MB</span>
+          <strong id="droplabel">Tap to choose files</strong>
+          <span class="small muted">PDF or Word (.docx) · up to ${MAX_FILES} files, 25 MB total</span>
         </label>
-        <input id="file" type="file" accept=".pdf,.doc,.docx,application/pdf" hidden>
-        <div id="filechip"></div>
-      </div>
-      <div class="field">
-        <label for="pages">Number of pages</label>
-        <input class="input" id="pages" type="number" min="1" max="500" value="1" inputmode="numeric">
-        <p class="small muted" id="pageshint">Enter how many pages your file has.</p>
+        <input id="file" type="file" accept=".pdf,.doc,.docx,application/pdf" multiple hidden>
+        <div id="filelist" class="filelist"></div>
       </div>
     </section>
 
@@ -349,48 +346,67 @@ function renderNewOrder() {
   const fileInput = $('file'), drop = $('drop');
 
   function refresh() {
-    const p = priceFor(form);
+    form.pages = form.files.reduce((sum, f) => sum + f.pages, 0);
+    const p = priceFor({ ...form, pages: Math.max(form.pages, 1) });
     $('summary').innerHTML = `
+      ${form.files.length > 1 ? `<div class="line small muted"><span>${form.files.length} files</span><span>${form.pages} pages total</span></div>` : ''}
       <div class="line"><span>${form.pages} page${form.pages > 1 ? 's' : ''} × ${form.copies} cop${form.copies > 1 ? 'ies' : 'y'} × ${peso(p.perPage)}</span><span>${peso(p.printing)}</span></div>
       <div class="line"><span>PrintDali service fee</span><span>${peso(p.fee)}</span></div>
       <p class="small muted">Fee: ${feeRuleText()}</p>
       <div class="line total"><span>Total</span><span>${peso(p.total)}</span></div>`;
     const pay = $('pay');
-    pay.disabled = !form.file;
-    pay.textContent = form.file ? `Pay ${peso(p.total)} with GCash` : 'Choose a file first';
+    const has = form.files.length > 0;
+    pay.disabled = !has;
+    pay.textContent = has ? `Pay ${peso(p.total)} with GCash` : 'Choose a file first';
+    $('droplabel').textContent = has ? 'Add more files' : 'Tap to choose files';
   }
 
-  async function setFile(file) {
-    if (!file) return;
-    if (!/\.(pdf|docx?)$/i.test(file.name)) { toast('Please choose a PDF or Word file.'); return; }
-    if (file.size > 25 * 1024 * 1024) { toast('That file is too big (max 25 MB).'); return; }
-    form.file = file;
-    $('filechip').innerHTML = `
+  function renderFiles() {
+    $('filelist').innerHTML = form.files.map((f, i) => `
       <div class="filechip">
         <svg width="28" height="32" viewBox="0 0 40 46" aria-hidden="true"><path d="M4 4h22l10 10v28H4z" fill="#F5C842"/><path d="M26 4v10h10" fill="#E0B232"/></svg>
-        <div class="meta"><p>${esc(file.name)}</p><p class="small muted">${fmtSize(file.size)}</p></div>
-        <button type="button" class="btn btn-ghost btn-small" id="change">Change</button>
-      </div>`;
-    $('change').onclick = () => fileInput.click();
-    if (/\.pdf$/i.test(file.name)) {
-      const n = await countPdfPages(file);
-      if (n > 0) {
-        form.pages = n;
-        $('pages').value = n;
-        $('pageshint').textContent = `We counted ${n} page${n > 1 ? 's' : ''} in your PDF.`;
+        <div class="meta">
+          <p>${esc(f.file.name)}</p>
+          <p class="small muted">${fmtSize(f.file.size)} · ${f.counted ? 'pages counted' : 'enter pages'}</p>
+        </div>
+        <label class="pagesbox"><span class="small">Pages</span>
+          <input class="input" type="number" min="1" max="500" inputmode="numeric" value="${f.pages}" data-i="${i}" aria-label="Pages in ${esc(f.file.name)}">
+        </label>
+        <button type="button" class="iconbtn" data-remove="${i}" aria-label="Remove ${esc(f.file.name)}">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>`).join('');
+    $('filelist').querySelectorAll('input[data-i]').forEach(inp => {
+      inp.oninput = () => { form.files[+inp.dataset.i].pages = Math.max(1, Math.min(500, parseInt(inp.value, 10) || 1)); refresh(); };
+    });
+    $('filelist').querySelectorAll('[data-remove]').forEach(btn => {
+      btn.onclick = () => { form.files.splice(+btn.dataset.remove, 1); renderFiles(); refresh(); };
+    });
+  }
+
+  async function addFiles(fileList) {
+    const incoming = Array.from(fileList || []);
+    for (const file of incoming) {
+      if (!/\.(pdf|docx?)$/i.test(file.name)) { toast(`${file.name}: only PDF or Word files.`); continue; }
+      if (form.files.length >= MAX_FILES) { toast(`Up to ${MAX_FILES} files per order.`); break; }
+      const total = form.files.reduce((sum, f) => sum + f.file.size, 0) + file.size;
+      if (total > MAX_BYTES) { toast('Files are too big together (max 25 MB per order).'); continue; }
+      let pages = 1, counted = false;
+      if (/\.pdf$/i.test(file.name)) {
+        const n = await countPdfPages(file);
+        if (n > 0) { pages = n; counted = true; }
       }
-    } else {
-      $('pageshint').textContent = 'Word file: enter the number of pages.';
+      form.files.push({ file, pages, counted });
     }
+    renderFiles();
     refresh();
   }
 
-  fileInput.onchange = () => setFile(fileInput.files[0]);
+  fileInput.onchange = () => { addFiles(fileInput.files); fileInput.value = ''; };
   drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('drag'); });
   drop.addEventListener('dragleave', () => drop.classList.remove('drag'));
-  drop.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('drag'); setFile(e.dataTransfer.files[0]); });
+  drop.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('drag'); addFiles(e.dataTransfer.files); });
 
-  $('pages').oninput = e => { form.pages = Math.max(1, Math.min(500, parseInt(e.target.value, 10) || 1)); refresh(); };
   document.querySelectorAll('input[name=color]').forEach(r => r.onchange = () => { form.color = r.value; refresh(); });
   document.querySelectorAll('input[name=paper]').forEach(r => r.onchange = () => { form.paper = r.value; refresh(); });
   $('minus').onclick = () => { form.copies = Math.max(1, form.copies - 1); $('copies').textContent = form.copies; refresh(); };
@@ -409,10 +425,12 @@ function renderNewOrder() {
 function sendOrder(form) {
   const st = getStudent() || {};
   const info = {
-    fileName: form.file.name, pages: form.pages, copies: form.copies, color: form.color,
+    files: form.files.map(f => ({ name: f.file.name, size: f.file.size, pages: f.pages })),
+    copies: form.copies, color: form.color,
     paper: form.paper, shop: form.shop, studentName: st.name, studentId: st.id,
   };
-  return api('POST', '/api/orders', form.file, {
+  // All files go in one upload, one after another; the server splits them by size.
+  return api('POST', '/api/orders', new Blob(form.files.map(f => f.file)), {
     'Content-Type': 'application/octet-stream',
     'X-Order-Info': encodeURIComponent(JSON.stringify(info)),
   });
@@ -549,7 +567,8 @@ function renderOrder(code) {
     <section class="card">
       <h3 style="font-size:17px">Order details</h3>
       <div class="summary small">
-        <div class="line"><span>File</span><span style="text-align:right;overflow-wrap:anywhere">${esc(o.fileName || '—')}</span></div>
+        ${o.files && o.files.length ? o.files.map((f, i) => `<div class="line"><span>${i === 0 ? (o.files.length > 1 ? `Files (${o.files.length})` : 'File') : ''}</span><span style="text-align:right;overflow-wrap:anywhere">${esc(f.name)} · ${f.pages} pg</span></div>`).join('')
+          : `<div class="line"><span>File</span><span style="text-align:right;overflow-wrap:anywhere">${esc(o.fileName || '—')}</span></div>`}
         <div class="line"><span>Print</span><span>${o.pages} pg × ${o.copies} · ${o.color === 'bw' ? 'B&amp;W' : 'Color'} · ${esc(o.paper)}</span></div>
         <div class="line"><span>Name</span><span>${esc(o.studentName || (getStudent() || {}).name || '')}</span></div>
         <div class="line"><span>Ordered</span><span>${fmtTime(o.createdAt)}</span></div>
@@ -592,11 +611,13 @@ function renderShop() {
     <article class="ticket">
       <div class="top"><span class="code">#${o.code}</span><span class="small muted">${fmtTime(o.createdAt)}</span></div>
       <p class="student">${esc(o.studentName || 'Student')} <span class="muted small">· ${esc(o.studentId || '')}</span></p>
-      <p class="file">${esc(o.fileName)}</p>
+      ${o.files && o.files.length > 1
+        ? `<ul class="ticketfiles">${o.files.map(f => `<li><a href="${f.url}?t=${encodeURIComponent(getShopToken())}" target="_blank" rel="noopener">${esc(f.name)}</a> <span class="muted small">${f.pages} pg</span></li>`).join('')}</ul>`
+        : `<p class="file">${esc(o.fileName)}</p>`}
       <p class="small muted">${o.pages} pg × ${o.copies} · ${o.color === 'bw' ? 'B&amp;W' : 'Color'} · ${esc(o.paper)}</p>
       <p class="small">Paid <strong>${peso(o.total)}</strong> ${o.payment === 'gcash' ? 'via GCash' : '(demo)'}${shopFilter === 'All shops' ? ` · ${esc(o.shop)}` : ''}</p>
       <div class="actions">
-        <a class="btn btn-ghost btn-small" href="${o.fileUrl}?t=${encodeURIComponent(getShopToken())}" target="_blank" rel="noopener">Open file</a>
+        ${!o.files || o.files.length <= 1 ? `<a class="btn btn-ghost btn-small" href="${o.fileUrl}?t=${encodeURIComponent(getShopToken())}" target="_blank" rel="noopener">Open file</a>` : ''}
         ${o.status === 'waiting' ? `<button class="btn btn-dark btn-small" data-act="printing" data-code="${o.code}">Start printing</button>` : ''}
         ${o.status === 'printing' ? `<button class="btn btn-primary btn-small" data-act="ready" data-code="${o.code}">Mark as ready</button>` : ''}
         ${o.status === 'ready' ? `<button class="btn btn-dark btn-small" data-act="picked" data-code="${o.code}">Picked up</button>` : ''}
