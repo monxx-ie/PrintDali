@@ -31,7 +31,8 @@ const CONFIG = {
   shops: ['Shop A, near gate', 'Shop B, CCS building'],
   papers: ['Short', 'A4', 'Long'],
 };
-const MAX_UPLOAD = 25 * 1024 * 1024; // 25 MB per file
+const MAX_UPLOAD = 25 * 1024 * 1024; // 25 MB per order (all files together)
+const MAX_FILES = 10;                // files per order
 const UNPAID_TIMEOUT = 60 * 60 * 1000; // unpaid orders are removed after 1 hour
 
 // ---------- Folders and saved data ----------
@@ -133,9 +134,11 @@ function serveFile(res, baseDir, relPath) {
   });
 }
 function removeFile(o) {
-  if (!o.fileUrl) return;
-  const name = decodeURIComponent(o.fileUrl.replace('/uploads/', ''));
-  fs.rmSync(path.join(UPLOADS, path.basename(name)), { force: true });
+  const urls = (o.files && o.files.length ? o.files.map(f => f.url) : [o.fileUrl]).filter(Boolean);
+  for (const u of urls) {
+    const name = decodeURIComponent(u.replace('/uploads/', ''));
+    fs.rmSync(path.join(UPLOADS, path.basename(name)), { force: true });
+  }
 }
 const safeName = n => String(n).replace(/[^\w.\- ]+/g, '_').slice(-120) || 'file';
 const clampInt = (v, lo, hi) => Math.max(lo, Math.min(hi, parseInt(v, 10) || lo));
@@ -249,18 +252,25 @@ async function handle(req, res) {
     return;
   }
 
-  // New order: the file is the request body, order details are in the X-Order-Info header.
+  // New order: the files are sent one after another in the request body;
+  // the X-Order-Info header lists each file's name, size and page count, plus the order details.
   if (p === '/api/orders' && req.method === 'POST') {
     let info;
     try { info = JSON.parse(decodeURIComponent(req.headers['x-order-info'] || '')); } catch { return json(res, 400, { error: 'Missing order details.' }); }
-    const fileName = String(info.fileName || '').slice(0, 200);
-    if (!/\.(pdf|docx?)$/i.test(fileName)) return json(res, 400, { error: 'Only PDF or Word files are allowed.' });
+    // Older single-file format still works
+    const list = Array.isArray(info.files) ? info.files : [{ name: info.fileName, size: null, pages: info.pages }];
+    if (!list.length) return json(res, 400, { error: 'Please choose at least one file.' });
+    if (list.length > MAX_FILES) return json(res, 400, { error: `You can upload up to ${MAX_FILES} files per order.` });
+    const files = list.map(f => ({ name: String(f.name || '').slice(0, 200), size: f.size == null ? null : Number(f.size), pages: clampInt(f.pages, 1, 500) }));
+    if (files.some(f => !/\.(pdf|docx?)$/i.test(f.name))) return json(res, 400, { error: 'Only PDF or Word files are allowed.' });
+    if (files.some(f => f.size !== null && (!Number.isInteger(f.size) || f.size <= 0))) return json(res, 400, { error: 'One of the files is empty.' });
     const studentName = cleanText(info.studentName, 60);
     const studentId = cleanText(info.studentId, 20);
     if (!studentName || !studentId) return json(res, 400, { error: 'Please sign in with your name and student ID first.' });
+    const totalPages = Math.min(5000, files.reduce((sum, f) => sum + f.pages, 0));
     const order = {
-      fileName,
-      pages: clampInt(info.pages, 1, 500),
+      fileName: files.length === 1 ? files[0].name : `${files[0].name} + ${files.length - 1} more`,
+      pages: totalPages,
       copies: clampInt(info.copies, 1, 50),
       color: info.color === 'color' ? 'color' : 'bw',
       paper: CONFIG.papers.includes(info.paper) ? info.paper : CONFIG.papers[0],
@@ -269,14 +279,22 @@ async function handle(req, res) {
     };
     const body = await readBody(req, MAX_UPLOAD);
     if (!body.length) return json(res, 400, { error: 'The file is empty.' });
+    if (files.length === 1 && files[0].size === null) files[0].size = body.length;
+    if (files.reduce((sum, f) => sum + f.size, 0) !== body.length) return json(res, 400, { error: 'The upload was incomplete. Please try again.' });
     db.seq += 1;
     const code = 'A-' + String(db.seq).padStart(3, '0');
-    const stored = `${code}-${safeName(fileName)}`;
-    fs.writeFileSync(path.join(UPLOADS, stored), body);
+    let offset = 0;
+    const saved = files.map((f, i) => {
+      const stored = `${code}-${i + 1}-${safeName(f.name)}`;
+      fs.writeFileSync(path.join(UPLOADS, stored), body.subarray(offset, offset + f.size));
+      offset += f.size;
+      return { name: f.name, pages: f.pages, size: f.size, url: '/uploads/' + encodeURIComponent(stored) };
+    });
     const now = Date.now();
     const full = {
       code, ...order, ...priceFor(order), fileSize: body.length,
-      fileUrl: '/uploads/' + encodeURIComponent(stored),
+      files: saved,
+      fileUrl: saved[0].url,
       payment: PAYMONGO_KEY ? 'gcash' : 'gcash-demo',
       status: PAYMONGO_KEY ? 'unpaid' : 'waiting',
       createdAt: now, updatedAt: now,
@@ -295,7 +313,7 @@ async function handle(req, res) {
     }
     db.orders.push(full);
     save();
-    console.log(`New order #${code} by ${studentName} (${studentId}): ${fileName} — ₱${full.total} ${PAYMONGO_KEY ? '(awaiting GCash)' : '(demo payment)'}`);
+    console.log(`New order #${code} by ${studentName} (${studentId}): ${saved.length} file(s), ${totalPages} pg — ₱${full.total} ${PAYMONGO_KEY ? '(awaiting GCash)' : '(demo payment)'}`);
     return json(res, 201, { order: fullOrder(full), checkoutUrl });
   }
 
